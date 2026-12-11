@@ -505,6 +505,24 @@ def dependency_graph(bom, by_ref):
     return result
 
 
+def legal_fields(component):
+    choices = component.get('licenses') or []
+    licenses = [choice['license'] for choice in choices if choice.get('license')]
+    evidence = component.get('evidence') or {}
+    notices = [component.get('copyright')] + [
+        item.get('text') for item in evidence.get('copyright') or []]
+    return {
+        'release_date': (component.get('releaseDate') or
+                         (component.get('releaseNotes') or {}).get('timestamp', '')),
+        'license_expression': '\n'.join(c['expression'] for c in choices if c.get('expression')),
+        'license_ids': '; '.join(c['id'] for c in licenses if c.get('id')),
+        'license_names': '; '.join(c['name'] for c in licenses if c.get('name')),
+        'license_urls': '\n'.join(c['url'] for c in licenses if c.get('url')),
+        'license_details_json': json.dumps(choices, ensure_ascii=False) if choices else '',
+        'copyright': '\n'.join(dict.fromkeys(text for text in notices if text)),
+    }
+
+
 def flatten(bom, context):
     if bom.get('bomFormat') != 'CycloneDX' or not isinstance(bom.get('components'), list):
         raise ExportError('Unexpected SBOM schema: expected CycloneDX components array')
@@ -517,12 +535,27 @@ def flatten(bom, context):
                'ecosystem': purl[4:].split('/', 1)[0] if purl.startswith('pkg:') else 'unknown',
                'purl': purl, 'scope': c.get('scope', ''), 'component_type': c.get('type', ''),
                'runtime_verified': 'not_assessed'}
+        row.update(legal_fields(c))
         packages.append(row)
         if ref:
             by_ref[ref] = row
     graph = dependency_graph(bom, by_ref)
     for row in packages:
         row['dependency_type'], row['introduced_by'] = graph.get(row['component_ref'], ('unknown', ''))
+    # Only root-reachable nodes give affirmative evidence of directness.
+    root = ((bom.get('metadata') or {}).get('component') or {}).get('bom-ref')
+    edges = {edge['ref']: edge.get('dependsOn') or [] for edge in bom.get('dependencies') or []
+             if isinstance(edge, dict) and edge.get('ref')}
+    direct_refs = set(edges.get(root, []))
+    reachable, pending = set(), list(direct_refs)
+    while pending:
+        ref = pending.pop()
+        if ref not in reachable:
+            reachable.add(ref)
+            pending.extend(edges.get(ref, []))
+    for row in packages:
+        ref = row['component_ref']
+        row['is_direct'] = 'true' if ref in direct_refs else 'false' if ref in reachable else 'unknown'
     vulnerabilities = bom.get('vulnerabilities', [])
     if not isinstance(vulnerabilities, list):
         raise ExportError('Unexpected vulnerabilities schema')
@@ -684,6 +717,8 @@ def container_findings(results, context):
 META = ['application_ids_json', 'application_names_json', 'application_tags_json', 'application_mapping_status', 'project_tags_json', 'scan_tags_json']
 BASE = META + ['product', 'product_mapping', 'project', 'applications', 'project_id', 'branch', 'scan_id', 'scan_date', 'scan_age_days']
 PKG = BASE + ['component_ref', 'package', 'version', 'ecosystem', 'purl', 'scope', 'component_type', 'dependency_type', 'introduced_by', 'runtime_verified']
+PKG += ['release_date', 'is_direct', 'license_expression', 'license_ids', 'license_names',
+        'license_urls', 'license_details_json', 'copyright']
 # findings.csv: one row per finding from every engine. Columns that do not apply to an engine are
 # empty: package columns for SAST/IaC/secrets, file and line for SCA and containers.
 FIND = BASE + ['engine', 'vulnerability', 'aliases', 'category', 'cwe', 'severity', 'cvss_score', 'triage_state', 'analysis_state', 'result_status',
