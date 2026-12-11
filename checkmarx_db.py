@@ -537,6 +537,11 @@ class Store:
                        s.get('status', ''), jsonb(s.get('statusDetails')), jsonb(s.get('engines')),
                        jsonb(s.get('tags'))) for s in scans])
 
+    def has_legal_snapshot(self, scan_id):
+        with self.transaction() as cur:
+            cur.execute('SELECT EXISTS (SELECT 1 FROM legal_sbom_scans WHERE scan_id = %s)', (scan_id,))
+            return cur.fetchone()[0]
+
     def legal_rows(self, scan_id):
         with self.transaction() as cur:
             cur.execute('SELECT package_rows FROM legal_sbom_scans WHERE scan_id = %s', (scan_id,))
