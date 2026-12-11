@@ -112,6 +112,30 @@ class Tests(unittest.TestCase):
         self.assertNotIn('headers', client.download.get.call_args.kwargs)
         self.assertFalse(client.download.get.call_args.kwargs['allow_redirects'])
 
+    @patch('checkmarx_exposure.time.sleep')
+    def test_repeated_unclassified_bad_request_stops(self, sleep):
+        client = self.export_client([self.response(400, {}) for _ in range(3)])
+        with self.assertRaisesRegex(cx.ExportError, 'HTTP 400 on three'):
+            client.export('scan', 'ScanReportJson', 600)
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch('checkmarx_exposure.time.sleep')
+    def test_explicit_pending_bad_request_can_recover(self, sleep):
+        client = self.export_client([self.response(400, {'message': 'Report not ready'}) for _ in range(4)]
+                                    + [self.response(202, {'exportId': 'job'})])
+        self.assertEqual(client._request_export('scan', 'ScanReportJson', cx.time.monotonic() + 600), 'job')
+        self.assertEqual(sleep.call_count, 4)
+
+    def test_shared_cycle_retains_all_direct_origins(self):
+        graph = {'metadata': {'component': {'bom-ref': 'root'}}, 'dependencies': [
+            {'ref': 'root', 'dependsOn': ['a', 'b']}, {'ref': 'a', 'dependsOn': ['c']},
+            {'ref': 'b', 'dependsOn': ['c']}, {'ref': 'c', 'dependsOn': ['d']},
+            {'ref': 'd', 'dependsOn': ['c']}]}
+        packages = {ref: {'package': ref, 'version': '1'} for ref in 'abcd'}
+        result = cx.dependency_graph(graph, packages)
+        self.assertEqual(result['c'], ('transitive', 'a@1; b@1'))
+        self.assertEqual(result['c'], result['d'])
+
     def test_api_key_client_id(self):
         claims = cx.base64.urlsafe_b64encode(b'{"azp":"custom-app"}').decode().rstrip('=')
         self.assertEqual(cx.token_client_id('h.' + claims + '.s'), 'custom-app')
