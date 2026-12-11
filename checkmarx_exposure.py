@@ -505,6 +505,50 @@ def dependency_graph(bom, by_ref):
     return result
 
 
+LEGAL_COLUMNS = ['project', 'project_id', 'applications', 'branch', 'scan_id', 'Id', 'Name',
+                 'Version', 'IsDirect', 'Licenses', 'Copyright', 'ReleaseDate']
+
+
+def legal_package_rows(report, context):
+    data = {key.lower(): value for key, value in report.items()} if isinstance(report, dict) else {}
+    packages = data.get('packages')
+    if not isinstance(packages, list):
+        raise ExportError('ScanReportJson: missing Packages array for legal inventory')
+    for package in packages:
+        if not isinstance(package, dict):
+            raise ExportError('ScanReportJson: invalid package record')
+        fields = {key.lower(): value for key, value in package.items()}
+        row = {key: context.get(key, '') for key in LEGAL_COLUMNS[:5]}
+        for key in LEGAL_COLUMNS[5:]:
+            value = fields.get(key.lower())
+            if key == 'IsDirect' and value is None:
+                value = fields.get('isdirectdependency')
+            if key == 'IsDirect' and value is None:
+                value = 'unknown'
+            if isinstance(value, (dict, list, bool)):
+                value = json.dumps(value, ensure_ascii=False)
+            row[key] = value
+        yield row
+
+
+def legal_fields(component):
+    choices = component.get('licenses') or []
+    licenses = [choice['license'] for choice in choices if choice.get('license')]
+    evidence = component.get('evidence') or {}
+    notices = [component.get('copyright')] + [
+        item.get('text') for item in evidence.get('copyright') or []]
+    return {
+        'release_date': (component.get('releaseDate') or
+                         (component.get('releaseNotes') or {}).get('timestamp', '')),
+        'license_expression': '\n'.join(c['expression'] for c in choices if c.get('expression')),
+        'license_ids': '; '.join(c['id'] for c in licenses if c.get('id')),
+        'license_names': '; '.join(c['name'] for c in licenses if c.get('name')),
+        'license_urls': '\n'.join(c['url'] for c in licenses if c.get('url')),
+        'license_details_json': json.dumps(choices, ensure_ascii=False) if choices else '',
+        'copyright': '\n'.join(dict.fromkeys(text for text in notices if text)),
+    }
+
+
 def flatten(bom, context):
     if bom.get('bomFormat') != 'CycloneDX' or not isinstance(bom.get('components'), list):
         raise ExportError('Unexpected SBOM schema: expected CycloneDX components array')
@@ -517,12 +561,27 @@ def flatten(bom, context):
                'ecosystem': purl[4:].split('/', 1)[0] if purl.startswith('pkg:') else 'unknown',
                'purl': purl, 'scope': c.get('scope', ''), 'component_type': c.get('type', ''),
                'runtime_verified': 'not_assessed'}
+        row.update(legal_fields(c))
         packages.append(row)
         if ref:
             by_ref[ref] = row
     graph = dependency_graph(bom, by_ref)
     for row in packages:
         row['dependency_type'], row['introduced_by'] = graph.get(row['component_ref'], ('unknown', ''))
+    # Only root-reachable nodes give affirmative evidence of directness.
+    root = ((bom.get('metadata') or {}).get('component') or {}).get('bom-ref')
+    edges = {edge['ref']: edge.get('dependsOn') or [] for edge in bom.get('dependencies') or []
+             if isinstance(edge, dict) and edge.get('ref')}
+    direct_refs = set(edges.get(root, []))
+    reachable, pending = set(), list(direct_refs)
+    while pending:
+        ref = pending.pop()
+        if ref not in reachable:
+            reachable.add(ref)
+            pending.extend(edges.get(ref, []))
+    for row in packages:
+        ref = row['component_ref']
+        row['is_direct'] = 'true' if ref in direct_refs else 'false' if ref in reachable else 'unknown'
     vulnerabilities = bom.get('vulnerabilities', [])
     if not isinstance(vulnerabilities, list):
         raise ExportError('Unexpected vulnerabilities schema')
@@ -684,6 +743,8 @@ def container_findings(results, context):
 META = ['application_ids_json', 'application_names_json', 'application_tags_json', 'application_mapping_status', 'project_tags_json', 'scan_tags_json']
 BASE = META + ['product', 'product_mapping', 'project', 'applications', 'project_id', 'branch', 'scan_id', 'scan_date', 'scan_age_days']
 PKG = BASE + ['component_ref', 'package', 'version', 'ecosystem', 'purl', 'scope', 'component_type', 'dependency_type', 'introduced_by', 'runtime_verified']
+PKG += ['release_date', 'is_direct', 'license_expression', 'license_ids', 'license_names',
+        'license_urls', 'license_details_json', 'copyright']
 # findings.csv: one row per finding from every engine. Columns that do not apply to an engine are
 # empty: package columns for SAST/IaC/secrets, file and line for SCA and containers.
 FIND = BASE + ['engine', 'vulnerability', 'aliases', 'category', 'cwe', 'severity', 'cvss_score', 'triage_state', 'analysis_state', 'result_status',
@@ -871,6 +932,7 @@ def parse_args(argv=None):
     p.add_argument('--stale-days', type=int, default=30)
     p.add_argument('--export-timeout', type=int, default=600, help='Seconds allowed per report export')
     p.add_argument('--product-map', type=Path, help='CSV with project_id,product columns')
+    p.add_argument('--legal-sbom', action='store_true', help='Export legal_sbom.csv from SCA package report records')
     p.add_argument('--raw-scan-report', action='store_true', help='Also download original ScanReportJson for review')
     p.add_argument('--raw-csv', action='store_true',
                    help="Write values exactly as returned. By default, cells starting with = + - @ get a leading ' "
@@ -1131,6 +1193,12 @@ class Exporter:
                  scan_age_days=round(age, 1) if age_valid else '',
                  newer_scan_than_selected=latest['id'] != scan['id'])
         fresh = 'exported' if age_valid and age <= self.args.stale_days else 'stale_or_unknown_date'
+        if skip and engine == 'sca' and 'legal_sbom' in self.csv:
+            try:
+                content = self.client.export(scan['id'], 'ScanReportJson', self.args.export_timeout)
+                self.csv['legal_sbom'].write(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
+            except (ExportError, *RECOVERABLE) as exc:
+                return {**c, 'status': 'export_error', 'error': safe_error(exc)}
         if skip:  # --db: this scan was applied by an earlier run.
             c.update(status='already_loaded' if fresh == 'exported' else fresh, vulnerability_section='present')
             return c
@@ -1157,10 +1225,13 @@ class Exporter:
             loaded = {'rows': vulns, 'section': section, 'packages': pkgs, 'dismissed': dismissed}
         except (ExportError, *RECOVERABLE) as exc:
             errors.append('CycloneDxJson: ' + safe_error(exc))
-        if self.args.raw_scan_report:
+        if self.args.raw_scan_report or 'legal_sbom' in self.csv:
             try:
                 content = self.client.export(scan['id'], 'ScanReportJson', self.args.export_timeout)
-                (self.raw / f'{stem}.scan-report.json').write_bytes(content)
+                if self.args.raw_scan_report:
+                    (self.raw / f'{stem}.scan-report.json').write_bytes(content)
+                if 'legal_sbom' in self.csv:
+                    self.csv['legal_sbom'].write(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
             except (ExportError, *RECOVERABLE) as exc:
                 errors.append('ScanReportJson: ' + safe_error(exc))
         if loaded and self.store:
@@ -1307,6 +1378,9 @@ def export_run(args, client, product_map, out, store=None):
                              ('packages', PKG), ('package_matches', PKG), ('findings', FIND), ('matches', FIND)]:
             csvs[name] = CsvWriter(out / f'{name}.csv', fields, escape=not args.raw_csv)
             stack.callback(csvs[name].close)
+        if getattr(args, 'legal_sbom', False):
+            csvs['legal_sbom'] = CsvWriter(out / 'legal_sbom.csv', LEGAL_COLUMNS, escape=not args.raw_csv)
+            stack.callback(csvs['legal_sbom'].close)
         progress = Progress(len(projects), enabled=not args.no_progress)
         stack.callback(progress.close)  # Ends the bar's line even if the run stops with an error.
         client.on_wait = progress.wait
