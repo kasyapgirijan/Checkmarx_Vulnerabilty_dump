@@ -245,7 +245,8 @@ def from_database(db_config):
 # ---------------------------------------------------------------- report
 
 def location(row):
-    return (str(row.get('project_id')), row.get('branch') or '', row.get('scan_type'), row.get('image_name') or '',
+    return (str(row.get('project_id')), row.get('branch') or '', row.get('scan_id') or '', row.get('scan_type'),
+            row.get('image_name') or '', row.get('image_tag') or '',
             normalize_name(row.get('package')), str(row.get('version') or ''))
 
 

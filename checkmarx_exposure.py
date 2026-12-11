@@ -369,10 +369,11 @@ class Client:
             'hideDevAndTestDependencies': False, 'showOnlyEffectiveLicenses': False,
             'excludePackages': False, 'excludeLicenses': False,
             'excludeVulnerabilities': False, 'excludePolicies': False}}
+        ambiguous_errors = 0
         while True:
             response = self.send('POST', EXPORT_ENDPOINT, json=payload)
-            # 400 is returned while SCA results are not yet exportable, and 429 when rate
-            # limited; neither creates a job, so retrying cannot duplicate work.
+            # Checkmarx also uses 400 during report preparation. Distinguish a persistent
+            # unclassified rejection from an explicit temporary state.
             if response.status_code not in (400, 429) or time.monotonic() >= deadline:
                 job = checked_json(response, 'Export request')
                 if not job.get('exportId'):
@@ -380,10 +381,22 @@ class Client:
                 return job['exportId']
             if response.status_code == 429:
                 self._waiting('rate limited by Checkmarx, retrying')
-                time.sleep(retry_after(response, POLL_INTERVAL))
+                delay = retry_after(response, POLL_INTERVAL)
             else:
-                self._waiting(f'waiting for {fmt} results to become exportable')
-                time.sleep(POLL_INTERVAL)
+                reason = response.content[:4096].lower()
+                transient = any(marker in reason for marker in (
+                    b'not ready', b'not yet', b'in progress', b'processing', b'not available yet'))
+                if not transient:
+                    ambiguous_errors += 1
+                    if ambiguous_errors >= 3:
+                        raise ExportError(f'{fmt}: HTTP 400 on three export requests; check scan eligibility '
+                                          'and report parameters')
+                self._waiting(f'{fmt}: HTTP 400, retrying export request')
+                delay = POLL_INTERVAL
+            remaining = deadline - time.monotonic()
+            if delay >= remaining:
+                raise ExportError(f'{fmt}: export request retry exceeds timeout (HTTP {response.status_code})')
+            time.sleep(delay)
 
     def _download(self, export_id):
         path = f'{EXPORT_ENDPOINT}/{quote(str(export_id), safe="")}/download'
@@ -482,31 +495,35 @@ def dependency_graph(bom, by_ref):
     root = ((bom.get('metadata') or {}).get('component') or {}).get('bom-ref')
     roots = {r for r in children if r not in by_ref} | ({root} if root else set())
     direct = {ref for ref in by_ref if ref not in parents or parents[ref] & roots}
+    # Follow each direct package downstream once. Long chains otherwise walk the
+    # same ancestors once per package. Stop at other direct packages and graph roots.
+    origins = {}
+    for ref in direct:
+        package = by_ref[ref]
+        label = package['package'] + ('@' + package['version'] if package['version'] else '')
+        pending = list(children.get(ref, ()))
+        seen = {ref}
+        while pending:
+            child = pending.pop()
+            if child in seen or child in direct or child in roots:
+                continue
+            seen.add(child)
+            if child in by_ref:
+                origins.setdefault(child, set()).add(label)
+            pending.extend(children.get(child, ()))
     result = {}
     for ref in by_ref:
         if ref in direct:
             result[ref] = ('direct', '')
             continue
-        # Walk up the graph to the direct dependencies this package is reached through.
-        seen, stack, via = {ref}, list(parents.get(ref, ())), set()
-        while stack:
-            node = stack.pop()
-            if node in seen:
-                continue
-            seen.add(node)
-            if node in direct:
-                via.add(node)
-            elif node not in roots:
-                stack.extend(parents.get(node, ()))
-        names = sorted({by_ref[r]['package'] + ('@' + by_ref[r]['version'] if by_ref[r]['version'] else '')
-                        for r in via})
+        names = sorted(origins.get(ref, ()))
         extra = len(names) - INTRODUCED_BY_LIMIT
         result[ref] = ('transitive', '; '.join(names[:INTRODUCED_BY_LIMIT]) + (f'; +{extra} more' if extra > 0 else ''))
     return result
 
 
 LEGAL_COLUMNS = ['project', 'project_id', 'applications', 'branch', 'scan_id', 'Id', 'Name',
-                 'Version', 'IsDirect', 'Licenses', 'Copyright', 'ReleaseDate']
+                 'Version', 'IsDirect', 'Licenses', 'Copyright', 'ReleaseDate', 'Purl', 'InventorySource']
 
 
 def legal_package_rows(report, context):
@@ -519,7 +536,7 @@ def legal_package_rows(report, context):
             raise ExportError('ScanReportJson: invalid package record')
         fields = {key.lower(): value for key, value in package.items()}
         row = {key: context.get(key, '') for key in LEGAL_COLUMNS[:5]}
-        for key in LEGAL_COLUMNS[5:]:
+        for key in LEGAL_COLUMNS[5:-1]:
             value = fields.get(key.lower())
             if key == 'IsDirect' and value is None:
                 value = fields.get('isdirectdependency')
@@ -528,7 +545,44 @@ def legal_package_rows(report, context):
             if isinstance(value, (dict, list, bool)):
                 value = json.dumps(value, ensure_ascii=False)
             row[key] = value
+        row['InventorySource'] = 'scan_report'
         yield row
+
+
+def combined_legal_rows(packages, report_rows, context):
+    """Preserve both inventories. Enrich only unambiguous component matches within this scan."""
+    from collections import defaultdict
+    index = defaultdict(list)
+    rows = []
+    for package in packages:
+        row = {key: context.get(key, '') for key in LEGAL_COLUMNS[:5]}
+        row.update(Id=package['component_ref'], Name=package['package'], Version=package['version'],
+                   Purl=package['purl'], IsDirect=package['is_direct'], Licenses=package['license_details_json'],
+                   Copyright=package['copyright'], ReleaseDate=package['release_date'], InventorySource='cyclonedx')
+        pos = len(rows)
+        rows.append(row)
+        for identity in {row['Purl'], row['Id']} - {''}:
+            index[('id', identity)].append(pos)
+        if row['Name'] and row['Version']:
+            index[(package['ecosystem'], row['Name'], row['Version'])].append(pos)
+    for report in report_rows:
+        name = report.get('Name') or ''
+        ecosystem = (report.get('Id') or '').partition('-')[0].lower()
+        if ecosystem == 'maven':
+            name = name.replace(':', '/')
+        candidates = set()
+        for identity in (report.get('Purl'), report.get('Id')):
+            candidates.update(index.get(('id', identity), ()))
+        if not candidates:
+            candidates.update(index.get((ecosystem, name, report.get('Version')), ()))
+        if len(candidates) == 1:
+            pos = next(iter(candidates))
+            if rows[pos]['InventorySource'] == 'cyclonedx':
+                rows[pos].update({k: v for k, v in report.items() if v not in (None, '', 'unknown', '[]')})
+                rows[pos]['InventorySource'] = 'both'
+                continue
+        rows.append(report)
+    return rows
 
 
 def legal_fields(component):
@@ -1166,7 +1220,11 @@ class Exporter:
                 for number, scan in enumerate(todo, 1):
                     role = 'current' if scan['id'] == chosen['id'] else 'historical'
                     self.progress.step(f'{engine} branch {branch}: new scan {number}/{len(todo)} {scan["id"]}')
-                    self.coverage.append(self.export_scan({**base, 'scan_role': role}, latest, scan, engine))
+                    row = self.export_scan({**base, 'scan_role': role}, latest, scan, engine)
+                    self.coverage.append(row)
+                    if row['status'] == 'export_error':
+                        # Keep the branch watermark behind the failed scan so the next run retries it.
+                        break
 
     def fetch_scans(self, pid, context):
         scans = []
@@ -1194,9 +1252,22 @@ class Exporter:
                  newer_scan_than_selected=latest['id'] != scan['id'])
         fresh = 'exported' if age_valid and age <= self.args.stale_days else 'stale_or_unknown_date'
         if skip and engine == 'sca' and 'legal_sbom' in self.csv:
+            if self.args.no_files and self.store.has_legal_snapshot(scan['id']):
+                return {**c, 'status': 'already_loaded' if fresh == 'exported' else fresh,
+                        'vulnerability_section': 'present'}
+            cached = None if self.args.no_files else self.store.legal_rows(scan['id'])
+            if cached is not None:
+                self.csv['legal_sbom'].write(cached)
+                return {**c, 'status': 'already_loaded' if fresh == 'exported' else fresh,
+                        'vulnerability_section': 'present'}
             try:
                 content = self.client.export(scan['id'], 'ScanReportJson', self.args.export_timeout)
-                self.csv['legal_sbom'].write(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
+                reports = list(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
+                bom = self.client.export(scan['id'], 'CycloneDxJson', self.args.export_timeout)
+                pkgs = flatten(decode_json(bom, 'CycloneDX'), c)[0]
+                rows = combined_legal_rows(pkgs, reports, c)
+                self.store.save_legal_rows(c, scan, rows)
+                self.csv['legal_sbom'].write(rows)
             except (ExportError, *RECOVERABLE) as exc:
                 return {**c, 'status': 'export_error', 'error': safe_error(exc)}
         if skip:  # --db: this scan was applied by an earlier run.
@@ -1208,13 +1279,15 @@ class Exporter:
             return self.export_code(c, scan, fresh, engine)
         stem = file_stem(scan['id'])
         errors, loaded = [], None
+        pkgs, reports = [], []
         try:
             content = self.client.export(scan['id'], 'CycloneDxJson', self.args.export_timeout)
             (self.raw / f'{stem}.cdx.json').write_bytes(content)  # Original evidence, unmodified.
             pkgs, vulns, section, unresolved = flatten(decode_json(content, 'CycloneDX'),
                                                        {k: c.get(k, '') for k in BASE})
             self.csv['packages'].write(pkgs)
-            vulns = apply_sca_states(vulns, self.sca_triage(scan['id']))
+            if vulns:
+                vulns = apply_sca_states(vulns, self.sca_triage(scan['id']))
             vulns, dismissed = split_by_triage(vulns, self.args.triage)
             self.csv['findings'].write(vulns)
             self.csv['matches'].write(r for r in vulns if self.matches(r))
@@ -1231,9 +1304,16 @@ class Exporter:
                 if self.args.raw_scan_report:
                     (self.raw / f'{stem}.scan-report.json').write_bytes(content)
                 if 'legal_sbom' in self.csv:
-                    self.csv['legal_sbom'].write(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
+                    reports = list(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
             except (ExportError, *RECOVERABLE) as exc:
                 errors.append('ScanReportJson: ' + safe_error(exc))
+        if 'legal_sbom' in self.csv:
+            rows = combined_legal_rows(pkgs, reports, c)
+            self.csv['legal_sbom'].write(rows)
+            if self.store:
+                if errors:
+                    return {**c, 'status': 'export_error', 'error': '; '.join(errors)}
+                self.store.save_legal_rows(c, scan, rows)
         if loaded and self.store:
             # Outside the try: a database failure stops the run instead of passing as an export error.
             self.store.load_scan(c['project_id'], c['branch'], 'sca', scan, **loaded)
@@ -1412,11 +1492,12 @@ def export_run(args, client, product_map, out, store=None):
                'runtime_assessment': 'Not performed; npm/pypi presence does not identify deployed runtimes',
                'limitations': ['Not a production deployment inventory', 'No new scans or vulnerability recalculation are triggered',
                                'No matches does not establish absence of exposure', 'Missing vulnerability section is unknown coverage']}
+    incomplete = (bool(metadata_errors) or any(coverage_gap(r) for r in exporter.coverage)
+                  or any(r['application_mapping_status'] == 'partial_or_unknown' for r in exporter.project_rows))
+    summary['incomplete'] = incomplete
     if store:
         summary['database'] = store.finish_run(summary)
     (out / 'run.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
-    incomplete = (bool(metadata_errors) or any(coverage_gap(r) for r in exporter.coverage)
-                  or any(r['application_mapping_status'] == 'partial_or_unknown' for r in exporter.project_rows))
     if store:
         db = summary['database']
         print(f'Database: {db["scans_loaded"]} new scan load(s), {db["new"]} new, {db["fixed"]} fixed, '

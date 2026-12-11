@@ -43,7 +43,7 @@ every package, every reported vulnerability, and which project, application and 
    notepad config.ini          # set base_url, token_url and api_key
    ```
 
-   On a company network that inspects HTTPS, also set `verify_ssl = false` in
+   On a company network that inspects HTTPS, set `verify_ssl` to your corporate CA bundle in
    `config.ini` (see [SSL errors](#ssl-errors-on-a-company-network)).
 
 2. Try one project first:
@@ -82,7 +82,6 @@ sca,containers --ecosystems npm --insecure --out selected` exports SCA and conta
 for the listed projects, puts npm SCA findings in `matches.csv`, and skips SSL checks.
 
 A project ID file is a CSV with one ID per row; see
-[`project-ids.example.csv`](project-ids.example.csv) and
 [A CSV of project IDs](#a-csv-of-project-ids).
 
 ## Configuration
@@ -151,27 +150,25 @@ read -rsp 'Checkmarx API key: ' CX_API_KEY && export CX_API_KEY
 Errors such as `CERTIFICATE_VERIFY_FAILED` usually mean a company proxy or firewall
 inspects HTTPS traffic and re-signs it with its own certificate.
 
-**Simplest fix on a trusted PC: turn SSL checks off.** In your local `config.ini`:
+Set the corporate root CA bundle in your local `config.ini`:
+
+```ini
+verify_ssl = C:\Secure\company-root-ca.pem
+```
+
+For temporary troubleshooting, you can disable verification:
 
 ```ini
 verify_ssl = false
 ```
 
-Or set it once for your Windows user (then open a new terminal):
-`setx CX_VERIFY_SSL false`. Or add `--insecure` to a single run.
+The `--insecure` option applies to a single run.
 
 This skips certificate and hostname checks and accepts the legacy renegotiation some
 proxies use. TLS 1.2 or newer and the default cipher list are still required. The run starts with `WARNING: SSL checks are disabled ...`, and `run.json`
 records `"tls_verification": "disabled"`. It only affects machines that set it; the
 default stays verified. Anyone able to intercept the traffic could read your API key
 and the results, so rotate the key if the network later turns out to be untrusted.
-
-**Safer alternative:** get your company's root certificate as a PEM file (from IT, or
-exported from your browser) and point to it, which keeps verification on:
-
-```ini
-verify_ssl = C:\Secure\company-root-ca.pem
-```
 
 **Still failing?**
 - No `WARNING: SSL checks are disabled` line means the setting was not picked up. Check
@@ -291,7 +288,7 @@ A file with just the IDs works too:
 5f6a7b8c-0000-0000-0000-000000000000
 ```
 
-[`project-ids.example.csv`](project-ids.example.csv) is a template to copy. Save the
+Copy either example above and save the
 file as CSV (Excel's "CSV UTF-8" is fine).
 
 IDs that are not exported (mistyped, deleted, not visible to the API identity, or
@@ -468,6 +465,21 @@ Both `config.ini` and `postgres.ini` are ignored by Git. The database and user m
 exist; the user needs rights to create the schema on the first run, and to read and write
 its tables after that.
 
+### Incremental legal inventory
+
+Run `python checkmarx_exposure.py --db --scan-types sca --legal-sbom --no-files` for a
+database-only refresh. Omit `--no-files` to also write the CSVs. The first legal run
+establishes a baseline for each branch, including a branch whose current SCA scan was
+already loaded for findings. Later runs store snapshots for newly processed scans and
+reuse a stored snapshot for an unchanged branch, including a successful empty inventory.
+Each snapshot is replaced atomically by scan ID on retry. A failed report export cannot
+replace a successful snapshot. Use `--full` to refresh the newest scan after same-scan
+metadata changes. Scans from before the baseline are outside the incremental history.
+
+Query `SELECT * FROM checkmarx.vw_current_legal_sbom` for one row per package in the
+latest saved legal snapshot per project and branch. The schema name follows your INI.
+The `legal_sbom_scans` table retains the individual successful scan snapshots.
+
 **How a run works**
 
 - For each project, branch and scan type, the first run loads the newest completed scan
@@ -488,6 +500,7 @@ its tables after that.
 - `--db` cannot be combined with `--dump-all`; the database builds the history instead.
 - `--full` reloads the newest completed scan of every branch even if it is already
   loaded. Use it once after an upgrade that adds columns, to fill them for existing rows.
+- A completed run with coverage gaps records `PARTIAL` and exits with code 2.
 - Each scan is committed on its own. If a run stops partway, scans already loaded stay,
   and the next run carries on from there. The run is recorded in `runs` with
   `status = FAILED` and the reason in `error`.

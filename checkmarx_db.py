@@ -50,6 +50,28 @@ CREATE TABLE IF NOT EXISTS scans (
     tags jsonb,
     last_seen_at timestamptz
 );
+CREATE TABLE IF NOT EXISTS legal_sbom_scans (
+    scan_id text PRIMARY KEY REFERENCES scans(scan_id),
+    project_id text NOT NULL,
+    branch text NOT NULL,
+    scan_created_at timestamptz,
+    package_rows jsonb NOT NULL CHECK (jsonb_typeof(package_rows) = 'array')
+);
+CREATE INDEX IF NOT EXISTS legal_sbom_branch_idx
+    ON legal_sbom_scans (project_id, branch, scan_created_at DESC NULLS LAST, scan_id DESC);
+CREATE OR REPLACE VIEW vw_current_legal_sbom AS
+    SELECT latest.project_id, p.name AS project, p.applications, latest.branch,
+           latest.scan_id, latest.scan_created_at, r."Id" AS package_id, r."Name" AS package_name,
+           r."Version" AS version, r."Purl" AS purl, r."IsDirect" AS is_direct,
+           r."Licenses" AS licenses, r."Copyright" AS copyright, r."ReleaseDate" AS release_date,
+           r."InventorySource" AS inventory_source
+    FROM (SELECT DISTINCT ON (project_id, branch) *
+          FROM legal_sbom_scans
+          ORDER BY project_id, branch, scan_created_at DESC NULLS LAST, scan_id DESC) latest
+    LEFT JOIN projects p ON p.project_id = latest.project_id
+    CROSS JOIN LATERAL jsonb_to_recordset(latest.package_rows) AS r(
+        "Id" text, "Name" text, "Version" text, "Purl" text, "IsDirect" text,
+        "Licenses" text, "Copyright" text, "ReleaseDate" text, "InventorySource" text);
 CREATE TABLE IF NOT EXISTS scan_loads (
     scan_id text NOT NULL,
     engine text NOT NULL,
@@ -457,10 +479,11 @@ class Store:
             self.run_id = cur.fetchone()[0]
 
     def finish_run(self, summary):
+        status = 'PARTIAL' if summary.get('incomplete') else 'SUCCESS'
         summary = {**summary, 'database': dict(self.counts)}
         with self.transaction() as cur:
-            cur.execute("UPDATE runs SET finished_at = now(), status = 'SUCCESS', error = NULL, summary = %s::jsonb "
-                        "WHERE run_id = %s", (jsonb(summary), self.run_id))
+            cur.execute("UPDATE runs SET finished_at = now(), status = %s, error = NULL, summary = %s::jsonb "
+                        "WHERE run_id = %s", (status, jsonb(summary), self.run_id))
         return summary['database']
 
     def fail_run(self, error):
@@ -514,6 +537,26 @@ class Store:
                 """, [(str(s['id']), str(project_id), s.get('branch') or '(unknown)', to_time(s.get('createdAt')),
                        s.get('status', ''), jsonb(s.get('statusDetails')), jsonb(s.get('engines')),
                        jsonb(s.get('tags'))) for s in scans])
+
+    def has_legal_snapshot(self, scan_id):
+        with self.transaction() as cur:
+            cur.execute('SELECT EXISTS (SELECT 1 FROM legal_sbom_scans WHERE scan_id = %s)', (scan_id,))
+            return cur.fetchone()[0]
+
+    def legal_rows(self, scan_id):
+        with self.transaction() as cur:
+            cur.execute('SELECT package_rows FROM legal_sbom_scans WHERE scan_id = %s', (scan_id,))
+            snapshot = cur.fetchone()
+            return snapshot[0] if snapshot else None
+
+    def save_legal_rows(self, context, scan, rows):
+        with self.transaction() as cur:
+            cur.execute("""
+                INSERT INTO legal_sbom_scans (scan_id, project_id, branch, scan_created_at, package_rows)
+                VALUES (%s, %s, %s, %s, %s::jsonb)
+                ON CONFLICT (scan_id) DO UPDATE SET package_rows = EXCLUDED.package_rows
+                """, (scan['id'], context['project_id'], context['branch'], to_time(scan.get('createdAt')),
+                      jsonb(rows)))
 
     def branch_state(self, project_id):
         """{(branch, engine): (last_scan_id, last_scan_created_at)} for one project."""

@@ -62,6 +62,14 @@ class VersionTests(unittest.TestCase):
 
 
 class FolderReportTests(unittest.TestCase):
+    def test_historical_scans_keep_separate_cve_evidence(self):
+        rule = er.Rule('review', {'packages': 'demo', 'affected': '<2', 'cves': 'CVE-1'})
+        first = dict(project_id='p', branch='main', scan_type='sca', package='demo', version='1', scan_id='a')
+        second = {**first, 'scan_id': 'b'}
+        rows = er.build_report([first, second], [{**first, 'vulnerability': 'CVE-1'}], [rule], 'folder')
+        self.assertEqual({r['scan_id']: r['checkmarx_reported_target_cve'] for r in rows},
+                         {'a': 'yes', 'b': 'no'})
+
     def test_report_from_export_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / 'export'
