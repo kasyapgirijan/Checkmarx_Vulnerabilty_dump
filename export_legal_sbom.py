@@ -12,13 +12,14 @@ from checkmarx_exposure import DEFAULT_CONFIG, LEGAL_COLUMNS, spreadsheet_safe
 
 SELECT_PACKAGES = """
     SELECT project, project_id, applications, branch, scan_id, package_id, package_name,
-           version, is_direct, licenses, copyright, release_date, purl, inventory_source
+           version, lower(trim(is_direct)) AS is_direct, licenses, copyright, release_date, purl, inventory_source
     FROM {}
+    WHERE %s OR lower(trim(is_direct)) = 'true'
     ORDER BY project, project_id, branch, package_name, version, package_id, purl
 """
 
 
-def package_rows(config):
+def package_rows(config, *, all_dependencies=False):
     settings, schema = load_db_settings(config)
     try:
         import psycopg
@@ -31,7 +32,8 @@ def package_rows(config):
         with psycopg.connect(**settings, application_name='export_legal_sbom') as conn:
             conn.read_only = True
             with conn.cursor(name='legal_packages') as cur:
-                cur.execute(sql.SQL(SELECT_PACKAGES).format(sql.Identifier(schema, 'vw_current_legal_sbom')))
+                cur.execute(sql.SQL(SELECT_PACKAGES).format(sql.Identifier(schema, 'vw_current_legal_sbom')),
+                            (all_dependencies,))
                 yield from cur
     except psycopg.errors.UndefinedTable:
         raise DatabaseError(f'Legal SBOM view unavailable in schema {schema}. Check the schema and '
@@ -65,11 +67,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG, help='INI containing [postgres]')
     parser.add_argument('--out', type=Path, default=Path('legal_sbom.csv'), help='Destination CSV')
+    parser.add_argument('--all-dependencies', action='store_true',
+                        help='Include indirect and unknown dependencies (default: confirmed direct only)')
     args = parser.parse_args(argv)
     output = args.out.expanduser()
     if output.resolve() == args.config.expanduser().resolve():
         parser.error('Choose a CSV destination separate from the configuration file')
-    count = export_csv(package_rows(args.config), output)
+    count = export_csv(package_rows(args.config, all_dependencies=args.all_dependencies), output)
     print(f'Saved {count} package rows to {output.resolve()}')
     return 0
 

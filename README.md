@@ -484,8 +484,8 @@ python export_legal_sbom.py --config config.ini --out legal_sbom.csv
 ```
 
 Use `--config postgres.ini` for a separate database config. The database account needs
-schema usage and SELECT on `vw_current_legal_sbom`. The CSV includes the latest stored
-inventory for every project and branch with package rows. An empty result produces a
+schema usage and SELECT on `vw_current_legal_sbom`. The CSV defaults to confirmed direct dependencies (IsDirect = true) in the latest stored
+inventory for each project and branch. Add --all-dependencies to include indirect and unknown rows. An empty result produces a
 header-only CSV. A successful run replaces the destination file.
 
 Query `SELECT * FROM checkmarx.vw_current_legal_sbom` for one row per package in the
