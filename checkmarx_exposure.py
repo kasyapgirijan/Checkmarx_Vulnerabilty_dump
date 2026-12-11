@@ -1231,12 +1231,19 @@ class Exporter:
                  newer_scan_than_selected=latest['id'] != scan['id'])
         fresh = 'exported' if age_valid and age <= self.args.stale_days else 'stale_or_unknown_date'
         if skip and engine == 'sca' and 'legal_sbom' in self.csv:
+            cached = self.store.legal_rows(scan['id'])
+            if cached is not None:
+                self.csv['legal_sbom'].write(cached)
+                return {**c, 'status': 'already_loaded' if fresh == 'exported' else fresh,
+                        'vulnerability_section': 'present'}
             try:
                 content = self.client.export(scan['id'], 'ScanReportJson', self.args.export_timeout)
                 reports = list(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
                 bom = self.client.export(scan['id'], 'CycloneDxJson', self.args.export_timeout)
                 pkgs = flatten(decode_json(bom, 'CycloneDX'), c)[0]
-                self.csv['legal_sbom'].write(combined_legal_rows(pkgs, reports, c))
+                rows = combined_legal_rows(pkgs, reports, c)
+                self.store.save_legal_rows(c, scan, rows)
+                self.csv['legal_sbom'].write(rows)
             except (ExportError, *RECOVERABLE) as exc:
                 return {**c, 'status': 'export_error', 'error': safe_error(exc)}
         if skip:  # --db: this scan was applied by an earlier run.
@@ -1276,7 +1283,12 @@ class Exporter:
             except (ExportError, *RECOVERABLE) as exc:
                 errors.append('ScanReportJson: ' + safe_error(exc))
         if 'legal_sbom' in self.csv:
-            self.csv['legal_sbom'].write(combined_legal_rows(pkgs, reports, c))
+            rows = combined_legal_rows(pkgs, reports, c)
+            self.csv['legal_sbom'].write(rows)
+            if self.store:
+                if errors:
+                    raise ExportError('Incomplete legal inventory for scan ' + scan['id'] + ': ' + '; '.join(errors))
+                self.store.save_legal_rows(c, scan, rows)
         if loaded and self.store:
             # Outside the try: a database failure stops the run instead of passing as an export error.
             self.store.load_scan(c['project_id'], c['branch'], 'sca', scan, **loaded)
