@@ -506,7 +506,7 @@ def dependency_graph(bom, by_ref):
 
 
 LEGAL_COLUMNS = ['project', 'project_id', 'applications', 'branch', 'scan_id', 'Id', 'Name',
-                 'Version', 'IsDirect', 'Licenses', 'Copyright', 'ReleaseDate']
+                 'Version', 'IsDirect', 'Licenses', 'Copyright', 'ReleaseDate', 'Purl', 'InventorySource']
 
 
 def legal_package_rows(report, context):
@@ -519,7 +519,7 @@ def legal_package_rows(report, context):
             raise ExportError('ScanReportJson: invalid package record')
         fields = {key.lower(): value for key, value in package.items()}
         row = {key: context.get(key, '') for key in LEGAL_COLUMNS[:5]}
-        for key in LEGAL_COLUMNS[5:]:
+        for key in LEGAL_COLUMNS[5:-1]:
             value = fields.get(key.lower())
             if key == 'IsDirect' and value is None:
                 value = fields.get('isdirectdependency')
@@ -528,7 +528,44 @@ def legal_package_rows(report, context):
             if isinstance(value, (dict, list, bool)):
                 value = json.dumps(value, ensure_ascii=False)
             row[key] = value
+        row['InventorySource'] = 'scan_report'
         yield row
+
+
+def combined_legal_rows(packages, report_rows, context):
+    """Preserve both inventories. Enrich only unambiguous component matches within this scan."""
+    from collections import defaultdict
+    index = defaultdict(list)
+    rows = []
+    for package in packages:
+        row = {key: context.get(key, '') for key in LEGAL_COLUMNS[:5]}
+        row.update(Id=package['component_ref'], Name=package['package'], Version=package['version'],
+                   Purl=package['purl'], IsDirect=package['is_direct'], Licenses=package['license_details_json'],
+                   Copyright=package['copyright'], ReleaseDate=package['release_date'], InventorySource='cyclonedx')
+        pos = len(rows)
+        rows.append(row)
+        for identity in {row['Purl'], row['Id']} - {''}:
+            index[('id', identity)].append(pos)
+        if row['Name'] and row['Version']:
+            index[(package['ecosystem'], row['Name'], row['Version'])].append(pos)
+    for report in report_rows:
+        name = report.get('Name') or ''
+        ecosystem = (report.get('Id') or '').partition('-')[0].lower()
+        if ecosystem == 'maven':
+            name = name.replace(':', '/')
+        candidates = set()
+        for identity in (report.get('Purl'), report.get('Id')):
+            candidates.update(index.get(('id', identity), ()))
+        if not candidates:
+            candidates.update(index.get((ecosystem, name, report.get('Version')), ()))
+        if len(candidates) == 1:
+            pos = next(iter(candidates))
+            if rows[pos]['InventorySource'] == 'cyclonedx':
+                rows[pos].update({k: v for k, v in report.items() if v not in (None, '', 'unknown', '[]')})
+                rows[pos]['InventorySource'] = 'both'
+                continue
+        rows.append(report)
+    return rows
 
 
 def legal_fields(component):
@@ -1196,7 +1233,10 @@ class Exporter:
         if skip and engine == 'sca' and 'legal_sbom' in self.csv:
             try:
                 content = self.client.export(scan['id'], 'ScanReportJson', self.args.export_timeout)
-                self.csv['legal_sbom'].write(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
+                reports = list(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
+                bom = self.client.export(scan['id'], 'CycloneDxJson', self.args.export_timeout)
+                pkgs = flatten(decode_json(bom, 'CycloneDX'), c)[0]
+                self.csv['legal_sbom'].write(combined_legal_rows(pkgs, reports, c))
             except (ExportError, *RECOVERABLE) as exc:
                 return {**c, 'status': 'export_error', 'error': safe_error(exc)}
         if skip:  # --db: this scan was applied by an earlier run.
@@ -1208,6 +1248,7 @@ class Exporter:
             return self.export_code(c, scan, fresh, engine)
         stem = file_stem(scan['id'])
         errors, loaded = [], None
+        pkgs, reports = [], []
         try:
             content = self.client.export(scan['id'], 'CycloneDxJson', self.args.export_timeout)
             (self.raw / f'{stem}.cdx.json').write_bytes(content)  # Original evidence, unmodified.
@@ -1231,9 +1272,11 @@ class Exporter:
                 if self.args.raw_scan_report:
                     (self.raw / f'{stem}.scan-report.json').write_bytes(content)
                 if 'legal_sbom' in self.csv:
-                    self.csv['legal_sbom'].write(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
+                    reports = list(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
             except (ExportError, *RECOVERABLE) as exc:
                 errors.append('ScanReportJson: ' + safe_error(exc))
+        if 'legal_sbom' in self.csv:
+            self.csv['legal_sbom'].write(combined_legal_rows(pkgs, reports, c))
         if loaded and self.store:
             # Outside the try: a database failure stops the run instead of passing as an export error.
             self.store.load_scan(c['project_id'], c['branch'], 'sca', scan, **loaded)
