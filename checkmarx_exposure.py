@@ -505,6 +505,32 @@ def dependency_graph(bom, by_ref):
     return result
 
 
+LEGAL_COLUMNS = ['project', 'project_id', 'applications', 'branch', 'scan_id', 'Id', 'Name',
+                 'Version', 'IsDirect', 'Licenses', 'Copyright', 'ReleaseDate']
+
+
+def legal_package_rows(report, context):
+    data = {key.lower(): value for key, value in report.items()} if isinstance(report, dict) else {}
+    packages = data.get('packages')
+    if not isinstance(packages, list):
+        raise ExportError('ScanReportJson: missing Packages array for legal inventory')
+    for package in packages:
+        if not isinstance(package, dict):
+            raise ExportError('ScanReportJson: invalid package record')
+        fields = {key.lower(): value for key, value in package.items()}
+        row = {key: context.get(key, '') for key in LEGAL_COLUMNS[:5]}
+        for key in LEGAL_COLUMNS[5:]:
+            value = fields.get(key.lower())
+            if key == 'IsDirect' and value is None:
+                value = fields.get('isdirectdependency')
+            if key == 'IsDirect' and value is None:
+                value = 'unknown'
+            if isinstance(value, (dict, list, bool)):
+                value = json.dumps(value, ensure_ascii=False)
+            row[key] = value
+        yield row
+
+
 def legal_fields(component):
     choices = component.get('licenses') or []
     licenses = [choice['license'] for choice in choices if choice.get('license')]
@@ -906,6 +932,7 @@ def parse_args(argv=None):
     p.add_argument('--stale-days', type=int, default=30)
     p.add_argument('--export-timeout', type=int, default=600, help='Seconds allowed per report export')
     p.add_argument('--product-map', type=Path, help='CSV with project_id,product columns')
+    p.add_argument('--legal-sbom', action='store_true', help='Export legal_sbom.csv from SCA package report records')
     p.add_argument('--raw-scan-report', action='store_true', help='Also download original ScanReportJson for review')
     p.add_argument('--raw-csv', action='store_true',
                    help="Write values exactly as returned. By default, cells starting with = + - @ get a leading ' "
@@ -1166,6 +1193,12 @@ class Exporter:
                  scan_age_days=round(age, 1) if age_valid else '',
                  newer_scan_than_selected=latest['id'] != scan['id'])
         fresh = 'exported' if age_valid and age <= self.args.stale_days else 'stale_or_unknown_date'
+        if skip and engine == 'sca' and 'legal_sbom' in self.csv:
+            try:
+                content = self.client.export(scan['id'], 'ScanReportJson', self.args.export_timeout)
+                self.csv['legal_sbom'].write(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
+            except (ExportError, *RECOVERABLE) as exc:
+                return {**c, 'status': 'export_error', 'error': safe_error(exc)}
         if skip:  # --db: this scan was applied by an earlier run.
             c.update(status='already_loaded' if fresh == 'exported' else fresh, vulnerability_section='present')
             return c
@@ -1192,10 +1225,13 @@ class Exporter:
             loaded = {'rows': vulns, 'section': section, 'packages': pkgs, 'dismissed': dismissed}
         except (ExportError, *RECOVERABLE) as exc:
             errors.append('CycloneDxJson: ' + safe_error(exc))
-        if self.args.raw_scan_report:
+        if self.args.raw_scan_report or 'legal_sbom' in self.csv:
             try:
                 content = self.client.export(scan['id'], 'ScanReportJson', self.args.export_timeout)
-                (self.raw / f'{stem}.scan-report.json').write_bytes(content)
+                if self.args.raw_scan_report:
+                    (self.raw / f'{stem}.scan-report.json').write_bytes(content)
+                if 'legal_sbom' in self.csv:
+                    self.csv['legal_sbom'].write(legal_package_rows(decode_json(content, 'ScanReportJson'), c))
             except (ExportError, *RECOVERABLE) as exc:
                 errors.append('ScanReportJson: ' + safe_error(exc))
         if loaded and self.store:
@@ -1342,6 +1378,9 @@ def export_run(args, client, product_map, out, store=None):
                              ('packages', PKG), ('package_matches', PKG), ('findings', FIND), ('matches', FIND)]:
             csvs[name] = CsvWriter(out / f'{name}.csv', fields, escape=not args.raw_csv)
             stack.callback(csvs[name].close)
+        if getattr(args, 'legal_sbom', False):
+            csvs['legal_sbom'] = CsvWriter(out / 'legal_sbom.csv', LEGAL_COLUMNS, escape=not args.raw_csv)
+            stack.callback(csvs['legal_sbom'].close)
         progress = Progress(len(projects), enabled=not args.no_progress)
         stack.callback(progress.close)  # Ends the bar's line even if the run stops with an error.
         client.on_wait = progress.wait
