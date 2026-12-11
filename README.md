@@ -468,6 +468,21 @@ Both `config.ini` and `postgres.ini` are ignored by Git. The database and user m
 exist; the user needs rights to create the schema on the first run, and to read and write
 its tables after that.
 
+### Incremental legal inventory
+
+Run `python checkmarx_exposure.py --db --scan-types sca --legal-sbom --no-files` for a
+database-only refresh. Omit `--no-files` to also write the CSVs. The first legal run
+establishes a baseline for each branch, including a branch whose current SCA scan was
+already loaded for findings. Later runs store snapshots for newly processed scans and
+reuse a stored snapshot for an unchanged branch, including a successful empty inventory.
+Each snapshot is replaced atomically by scan ID on retry. A failed report export cannot
+replace a successful snapshot. Use `--full` to refresh the newest scan after same-scan
+metadata changes. Scans from before the baseline are outside the incremental history.
+
+Query `SELECT * FROM checkmarx.vw_current_legal_sbom` for one row per package in the
+latest saved legal snapshot per project and branch. The schema name follows your INI.
+The `legal_sbom_scans` table retains the individual successful scan snapshots.
+
 **How a run works**
 
 - For each project, branch and scan type, the first run loads the newest completed scan
