@@ -476,6 +476,18 @@ Each snapshot is replaced atomically by scan ID on retry. A failed report export
 replace a successful snapshot. Use `--full` to refresh the newest scan after same-scan
 metadata changes. Scans from before the baseline are outside the incremental history.
 
+Once snapshots have been loaded, regenerate the consolidated Legal CSV directly from
+PostgreSQL. This uses the existing `[postgres]` settings and makes zero Checkmarx API calls.
+
+```powershell
+python export_legal_sbom.py --config config.ini --out legal_sbom.csv
+```
+
+Use `--config postgres.ini` for a separate database config. The database account needs
+schema usage and SELECT on `vw_current_legal_sbom`. The CSV includes the latest stored
+inventory for every project and branch with package rows. An empty result produces a
+header-only CSV. A successful run replaces the destination file.
+
 Query `SELECT * FROM checkmarx.vw_current_legal_sbom` for one row per package in the
 latest saved legal snapshot per project and branch. The schema name follows your INI.
 The `legal_sbom_scans` table retains the individual successful scan snapshots.
