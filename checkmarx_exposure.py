@@ -1492,11 +1492,12 @@ def export_run(args, client, product_map, out, store=None):
                'runtime_assessment': 'Not performed; npm/pypi presence does not identify deployed runtimes',
                'limitations': ['Not a production deployment inventory', 'No new scans or vulnerability recalculation are triggered',
                                'No matches does not establish absence of exposure', 'Missing vulnerability section is unknown coverage']}
+    incomplete = (bool(metadata_errors) or any(coverage_gap(r) for r in exporter.coverage)
+                  or any(r['application_mapping_status'] == 'partial_or_unknown' for r in exporter.project_rows))
+    summary['incomplete'] = incomplete
     if store:
         summary['database'] = store.finish_run(summary)
     (out / 'run.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
-    incomplete = (bool(metadata_errors) or any(coverage_gap(r) for r in exporter.coverage)
-                  or any(r['application_mapping_status'] == 'partial_or_unknown' for r in exporter.project_rows))
     if store:
         db = summary['database']
         print(f'Database: {db["scans_loaded"]} new scan load(s), {db["new"]} new, {db["fixed"]} fixed, '

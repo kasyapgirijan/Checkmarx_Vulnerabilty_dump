@@ -479,10 +479,11 @@ class Store:
             self.run_id = cur.fetchone()[0]
 
     def finish_run(self, summary):
+        status = 'PARTIAL' if summary.get('incomplete') else 'SUCCESS'
         summary = {**summary, 'database': dict(self.counts)}
         with self.transaction() as cur:
-            cur.execute("UPDATE runs SET finished_at = now(), status = 'SUCCESS', error = NULL, summary = %s::jsonb "
-                        "WHERE run_id = %s", (jsonb(summary), self.run_id))
+            cur.execute("UPDATE runs SET finished_at = now(), status = %s, error = NULL, summary = %s::jsonb "
+                        "WHERE run_id = %s", (status, jsonb(summary), self.run_id))
         return summary['database']
 
     def fail_run(self, error):

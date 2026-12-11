@@ -328,6 +328,8 @@ class PostgresTests(unittest.TestCase):
         self.boms = {}  # The export fails (KeyError in the mock), so nothing is recorded.
         code, _ = self.run_export()
         self.assertEqual((code, self.findings()), (2, {}))
+        status = self.conn.execute(f'SELECT status FROM {self.schema}.runs ORDER BY run_id DESC LIMIT 1')
+        self.assertEqual(status.fetchone()[0], 'PARTIAL')
         self.boms = {'s1': bom('npm-a')}
         code, _ = self.run_export()
         self.assertEqual(code, 0)
